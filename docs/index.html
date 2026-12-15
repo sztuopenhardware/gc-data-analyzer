@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; connect-src 'none'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>GC Studio · 气相色谱分析</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="icon" href="mark.svg" />
+  </head>
+  <body>
+    <header>
+      <img width="38" height="38" alt="" src="mark.svg" /><strong>GC Studio</strong
+      ><span class="brand">气相色谱分析</span><span class="spacer"></span
+      ><span class="privacy"><i data-i="shield"></i>仅在本地处理</span
+      ><button id="help" class="ghost"><i data-i="help"></i>使用说明</button
+      ><button id="upload" class="primary"><i data-i="up"></i>导入 CSV</button
+      ><input type="file" multiple id="input" accept=".csv,.tsv,.txt" hidden />
+    </header>
+    <div id="warning" hidden role="alert">
+      <span></span><button aria-label="关闭提示" id="dismiss">×</button>
+    </div>
+    <main>
+      <aside>
+        <section>
+          <div class="heading">
+            <h2>数据文件 <b id="count"></b></h2>
+            <button id="clear" class="link">清空</button>
+          </div>
+          <div id="list"></div>
+          <button id="drop"><i data-i="plus"></i>添加文件或拖入 CSV</button>
+          <div class="demo" id="demoNotice">当前为合成示例，导入后自动替换</div>
+          <button id="example" class="link" hidden>载入示例数据</button>
+        </section>
+        <section id="config">
+          <h2>采集设置</h2>
+          <div class="fields">
+            <label>信号通道<select id="channel"></select></label
+            ><label
+              >首列类型<select id="mode">
+                <option value="num">采样序号</option>
+                <option value="min">时间 (min)</option>
+                <option value="sec">时间 (s)</option>
+              </select></label
+            >
+          </div>
+          <div class="fields">
+            <label>采样频率 (Hz)<input id="rate" type="number" min="0.001" step="any" /></label
+            ><label
+              >信号单位<select id="unit">
+                <option>a.u.</option>
+                <option>mV</option>
+                <option>V</option>
+                <option>pA</option>
+                <option>nA</option>
+              </select></label
+            >
+          </div>
+          <label class="check"
+            ><input type="checkbox" id="trim" />去除末尾连续零值 <small id="trimmed"></small></label
+          ><button id="batch" class="link">将时间和去零设置应用到全部</button>
+        </section>
+        <section id="style">
+          <h2>曲线样式</h2>
+          <div class="fields">
+            <label>图例名称<input id="label" maxlength="120" /></label
+            ><label
+              >线宽 (px)<input id="width" type="number" min="0.5" max="6" step="0.1" value="1.7"
+            /></label>
+          </div>
+          <label class="check"><input type="checkbox" id="paper" />论文模式 · 白底、无网格</label>
+        </section>
+      </aside>
+      <article>
+        <nav>
+          <div id="tabs">
+            <button data-tab="compare" class="on"><i data-i="layers"></i>谱图对比</button
+            ><button data-tab="signal"><i data-i="wave"></i>信号处理</button
+            ><button data-tab="slope"><i data-i="slope"></i>斜率分析</button>
+          </div>
+          <div class="menu">
+            <button id="export"><i data-i="down"></i>导出<i data-i="chev"></i></button>
+            <div hidden id="options">
+              <button data-output="png">高清 PNG · 600 dpi</button
+              ><button data-output="svg">矢量 SVG</button><button data-output="raw">当前通道 CSV</button
+              ><button data-output="sg">滤波与导数 CSV</button
+              ><button data-output="slope">斜率结果 CSV</button>
+            </div>
+          </div>
+        </nav>
+        <div class="controls" id="compare">
+          <div class="seg">
+            <button class="on" data-view="stack"><i data-i="stack"></i>堆叠</button
+            ><button data-view="overlay"><i data-i="wave"></i>叠加</button>
+          </div>
+          <select id="adjust" aria-label="信号变换">
+            <option value="raw">原始信号</option>
+            <option value="zero">起点平移至零</option>
+            <option value="norm">归一化 [0, 1]</option>
+          </select>
+        </div>
+        <div id="signal" class="controls" hidden>
+          <strong>SG 滤波</strong
+          ><label>窗口<input type="number" id="window" value="31" min="3" step="2" max="1001" /></label
+          ><label>阶数<input type="number" id="order" value="3" min="1" max="8" /></label>
+          <div class="seg">
+            <button data-sg="stack" class="on">分轴</button><button data-sg="overlay">叠加</button>
+          </div>
+          <details>
+            <summary>曲线与倍率</summary>
+            <div id="scales"></div>
+          </details>
+        </div>
+        <div id="slope" class="controls" hidden>
+          <select id="targetMode" aria-label="目标类型">
+            <option value="time">时间 (min)</option>
+            <option value="index">索引 (从 0 起)</option></select
+          ><input id="targets" placeholder="多个目标用逗号分隔" aria-label="目标点" /><button
+            class="primary"
+            id="calculate"
+          >
+            计算斜率
+          </button>
+        </div>
+        <div class="toolbar">
+          <div id="info"></div>
+          <div class="spacer"></div>
+          <button id="zoomIn" title="放大时间轴"><i data-i="zoomin"></i></button
+          ><button id="zoomOut" title="缩小时间轴"><i data-i="zoomout"></i></button
+          ><button id="reset" title="重置视图"><i data-i="reset"></i></button
+          ><button id="expand" title="展开或收起谱图"><i data-i="expand"></i></button>
+        </div>
+        <div id="plot">
+          <div id="drawing"></div>
+          <div id="cursor" hidden></div>
+          <div id="tooltip" hidden></div>
+        </div>
+        <div class="foot">
+          <i data-i="mouse"></i><span id="hint">滚轮缩放 · 拖动平移 · 双击复位</span
+          ><span class="spacer"></span><span id="status"></span>
+        </div>
+        <section id="results" hidden>
+          <div class="heading">
+            <h2>斜率结果</h2>
+            <button id="copy">复制表格</button>
+          </div>
+          <p id="note"></p>
+          <div id="table"></div>
+        </section>
+      </article>
+    </main>
+    <dialog id="guide">
+      <div class="heading">
+        <h2>使用说明</h2>
+        <button id="close" aria-label="关闭说明">×</button>
+      </div>
+      <h3>导入与检查</h3>
+      <p>
+        可一次导入多个 CSV。首列为 num、index 或序号时，默认按 100 Hz
+        从首点换算成分钟；时间列默认为分钟，秒可手动选择。其余列须为数值信号。文件名中的“通道3”或“ch3”匹配表头
+        ch3，与列顺序无关。无表头按时间和信号列读取。请选择文件核对通道、单位和采样频率。
+      </p>
+      <h3>谱图对比</h3>
+      <p>
+        左侧勾选曲线，点击文件名切换当前文件，点击色块改色。堆叠时共享时间轴、纵轴独立。平移减去首点，归一化使用全程最小值和最大值。变换只影响对比视图，不改变分析输入。去零会移除所有末尾连续的零，包括可能真实的零值。
+      </p>
+      <h3>信号处理与斜率</h3>
+      <p>
+        信号处理和斜率分析只使用当前文件的所选通道。SG
+        窗口以点为单位，须为奇数。导数按分钟计算，倍率只影响显示。在斜率页点击谱图添加目标，或输入多个时间、从
+        0 起的索引。以原信号计算中心与前后 1、3、5 秒处的割线斜率；越界时间取最近端点，重合时不计算。
+      </p>
+      <h3>保存结果</h3>
+      <p>
+        图片保存当前视图；CSV
+        使用完整时间范围、未经显示缩放的数值。刷新或关闭页面将清除会话。数据在浏览器本地处理，不发送至服务器。
+      </p>
+    </dialog>
+    <div id="veil" hidden>松开以导入 CSV</div>
+    <script type="module" src="app.mjs"></script>
+  </body>
+</html>
