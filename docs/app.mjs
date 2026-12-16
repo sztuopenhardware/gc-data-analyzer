@@ -2,7 +2,26 @@ import { palette, offsets, parseCSV, extract, nearest, sg, slopes, examples } fr
 import { draw, fmt, esc, range, save, image } from "./plot.mjs";
 const $ = (id) => document.getElementById(id),
   all = (s) => [...document.querySelectorAll(s)];
+import {
+  initial,
+  focus,
+  toggleLink,
+  bounded,
+  zoomAround,
+  localRange,
+  ViewHistory,
+  clamp,
+  span,
+  at,
+} from "./view.mjs";
+import { alignmentUI } from "./align-ui.mjs";
+import { csvCell } from "./alignment.mjs";
 const icons = {
+  align: "M12 3v18M2 8h7m-3-3 3 3-3 3m16 5h-7m3-3-3 3 3 3",
+  back: "M20 12H4m7-7-7 7 7 7",
+  forward: "M4 12h16m-7-7 7 7-7 7",
+  box: "M3 8V3h5m8 0h5v5M3 16v5h5m8 0h5v-5M7 12h10m-5-5v10",
+  link: "M9 15l6-6M7 10l-3 3a5 5 0 0 0 7 7l3-3m3-3 3-3a5 5 0 0 0-7-7l-3 3",
   shield: "M12 2 3 6v6q1 7 9 10 8-3 9-10V6Z M8 12l3 3 5-6",
   help: "M22 12a10 10 0 1 0-20 0 10 10 0 0 0 20 0 M9 9a3 3 0 1 1 4 3q-1 .5-1 2 M12 17h.1",
   up: "M12 16V3m-5 5 5-5 5 5 M4 14v6h16v-6",
@@ -30,7 +49,11 @@ let files = examples(),
   chart,
   config,
   extent,
-  zoom = null,
+  historyState,
+  rows,
+  linked = true,
+  slopeClick,
+  candidate,
   drag = null;
 const titles = ["原始信号", "SG 平滑", "一阶导数", "二阶导数"];
 $("scales").innerHTML = titles
@@ -62,6 +85,7 @@ function filtered() {
 function choose(f) {
   if (f && f === current) return;
   current = f;
+  if (f?.visible) alignment.select(f);
   points = [];
   $("targets").value = "";
   warn(f?.warning);
@@ -92,6 +116,7 @@ function list() {
     };
     sel.onclick = () => choose(f);
     remove.onclick = () => {
+      alignment.invalidate(f);
       files = files.filter((g) => g !== f);
       if (f === current) choose(files[0]);
       else refresh();
@@ -128,6 +153,7 @@ function update(keys) {
     return;
   }
   for (const f of keys) {
+    const before = [f.mode, f.trim, f.rate, f.ch].join();
     f.mode = $("mode").value;
     f.trim = $("trim").checked;
     if (f.mode === "num") f.rate = +$("rate").value;
@@ -135,6 +161,7 @@ function update(keys) {
       if (f.ch !== +$("channel").value) f.warning = "";
       f.ch = +$("channel").value;
     }
+    if (before !== [f.mode, f.trim, f.rate, f.ch].join()) alignment.invalidate(f);
     f.data = null;
   }
   points = [];
@@ -147,8 +174,10 @@ $("label").onchange = () => {
   current.label = $("label").value.trim() || current.name;
   refresh(false);
 };
-for (const el of all("#signal input,#adjust,#unit,#paper,#width")) el.onchange = () => render();
+for (const el of all("#signal input,#adjust,#unit,#paper,#width"))
+  el.onchange = () => render(el.matches("#signal input,#adjust"));
 $("clear").onclick = () => {
+  alignment.reset();
   files = [];
   choose(null);
 };
@@ -178,7 +207,10 @@ async function load(incoming) {
     }
   }
   if (good.length) {
-    if (files[0]?.demo) files = [];
+    if (files[0]?.demo) {
+      alignment.reset();
+      files = [];
+    }
     files.push(...good);
     choose(good[0]);
   }
@@ -237,7 +269,10 @@ function seriesForTab() {
           const [lo, hi] = range(y);
           v = y.map((x) => (x - lo) / (hi - lo || 1));
         }
-        return curve(t, v, `${f.label} · ${f.names[f.ch]}`, f.color, mode === "norm" ? "归一化" : unit);
+        return alignment.series(
+          curve(t, v, `${f.label} · ${f.names[f.ch]}`, f.color, mode === "norm" ? "归一化" : unit),
+          f,
+        );
       });
   const { t, y } = data(current);
   if (tab === "slope")
@@ -258,15 +293,27 @@ function seriesForTab() {
     ];
   });
 }
-function render(reset = false) {
-  if (reset) zoom = null;
+const alignment = alignmentUI({
+  files: () => files,
+  data,
+  refresh: render,
+  compare: () => tab === "compare",
+  chart: () => chart,
+  config: () => config,
+  csv,
+});
+function render(reset = false, fine = false) {
+  cancelDrag();
+  slopeClick = null;
+  if (reset) historyState = null;
+  $("back").disabled = $("forward").disabled = true;
   hideTip();
   chart = config = null;
   $("status").textContent = $("info").textContent = "";
   $("results").hidden = tab !== "slope" || !points.length;
   $("calculate").disabled = !current;
   $("hint").textContent =
-    tab === "slope" ? "单击添加目标 · 拖动平移 · 点击复位按钮还原" : "滚轮缩放 · 拖动平移 · 双击复位";
+    (tab === "slope" ? "单击添加目标 · " : "") + "左键框选 · 右键平移 · 滚轮缩放 · 双击复位";
   for (const b of all("[data-output]"))
     b.disabled = !current || (b.dataset.output === "slope" && !points.length);
   if (points.length && tab === "slope") displayRows();
@@ -275,129 +322,327 @@ function render(reset = false) {
     const series = seriesForTab();
     if (!series.length) throw Error("请至少勾选一条曲线");
     extent = [Math.min(...series.map((s) => s.t[0])), Math.max(...series.map((s) => s.t.at(-1)))];
-    if (zoom && (zoom[0] < extent[0] || zoom[1] > extent[1])) zoom = null;
     config = {
       series,
+      axisTitle: alignment.axisTitle(),
       stacked: tab === "compare" ? stacked : tab === "signal" ? sgStack : false,
-      domain: zoom || extent,
       stroke: Math.max(0.5, Math.min(6, +$("width").value || 1.7)),
       paper: $("paper").checked,
       markers: tab === "slope" ? points : [],
     };
-    $("info").textContent =
-      tab === "compare"
-        ? `${series.length} 条曲线 · ${stacked ? "共享时间轴，独立纵轴" : "共享时间轴与纵轴"}`
-        : `${current.label} · ${current.names[current.ch]} · Δt ${fmt(data(current).dt * 60)} s`;
+    rows = config.stacked ? series.map((s) => [s]) : [series];
+    if (fine && historyState) {
+      const v = historyState.current;
+      const axes = v.axes.map(
+        (axis, i) => focus({ ...v, linked: false }, rows, i, axis.x, "pan").axes[i],
+      );
+      historyState = new ViewHistory({ ...v, axes });
+    }
+    historyState ??= new ViewHistory(initial(rows, extent, linked));
     paint();
   } catch (e) {
     $("drawing").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
   }
+  alignment.settings();
 }
-function paint() {
+const plot = $("plot"),
+  mode = () => $("boxMode").value;
+function paint(preview = null) {
   if (!config) return;
-  config.domain = zoom || extent;
+  const view = preview || historyState.current;
+  linked = view.linked;
+  config.view = view;
   const wide = document.body.classList.contains("wide");
-  chart = draw(config, $("plot").clientWidth, Math.max(480, innerHeight - (wide ? 246 : 342)));
+  chart = draw(config, plot.clientWidth, Math.max(480, innerHeight - (wide ? 276 : 372)));
   $("drawing").innerHTML = chart.svg;
-  $("status").textContent = config.domain.map((x) => fmt(x)).join(" – ") + " min";
+  $("back").disabled = !historyState.canBack;
+  $("forward").disabled = !historyState.canForward;
+  $("link").disabled = rows.length === 1;
+  $("link").setAttribute("aria-pressed", String(linked));
+  $("info").textContent =
+    tab === "compare"
+      ? `${config.series.length} 条曲线 · ${!stacked ? "共享时间轴与纵轴" : linked ? "共享时间轴，独立纵轴" : "独立时间轴与纵轴"}`
+      : `${current.label} · ${current.names[current.ch]} · Δt ${fmt(data(current).dt * 60)} s`;
+  $("status").textContent =
+    (!linked && rows.length > 1 ? `子图 ${view.active + 1} · ` : "") +
+    view.axes[view.active].x.map((v) => fmt(v, 9)).join(" – ") +
+    " min";
 }
-new ResizeObserver(() => paint()).observe($("plot"));
-window.addEventListener("resize", paint);
+function resize() {
+  cancelDrag();
+  paint();
+}
+new ResizeObserver(resize).observe(plot);
+window.addEventListener("resize", resize);
 $("expand").onclick = () => document.body.classList.toggle("wide");
+function commit(view, wheel = null) {
+  hideTip();
+  historyState.push(view, wheel);
+  paint();
+}
+function step(direction) {
+  if (!chart) return;
+  cancelDrag();
+  historyState.step(direction);
+  paint();
+}
+$("back").onclick = () => step(-1);
+$("forward").onclick = () => step(1);
+$("link").onclick = () => {
+  if (chart) commit(toggleLink(historyState.current, rows));
+};
+$("reset").onclick = () => {
+  if (chart) {
+    cancelDrag();
+    commit(initial(rows, extent, linked));
+  }
+};
 window.addEventListener("keydown", (e) => {
+  if ($("guide").open) return;
+  if (!drag) alignment.key(e);
   if (e.key === "Escape") {
+    if (drag) {
+      cancelDrag();
+      return;
+    }
     document.body.classList.remove("wide");
     $("options").hidden = true;
   }
+  if (chart && e.altKey && !e.ctrlKey && !e.metaKey && ["ArrowLeft", "ArrowRight"].includes(e.key)) {
+    e.preventDefault();
+    step(e.key === "ArrowLeft" ? -1 : 1);
+  }
 });
-function limit(start, width) {
-  const [a, b] = extent;
-  const w = Math.min(b - a, Math.max((b - a) * 0.0001, width));
-  const lo = Math.max(a, Math.min(start, b - w));
-  zoom = w >= b - a ? null : [lo, lo + w];
-  paint();
-}
-function magnify(factor, frac = 0.5) {
-  if (!config) return;
-  hideTip();
-  const [l, r] = config.domain;
-  limit(l + (r - l) * (1 - factor) * frac, (r - l) * factor);
+function magnify(factor, index = historyState?.current.active, fraction = 0.5, wheel = false) {
+  if (!chart || drag) return;
+  const view = historyState.current,
+    axis = view.axes[index];
+  const x = zoomAround(axis.x, factor, fraction, extent);
+  if (x[0] === axis.x[0] && x[1] === axis.x[1]) return;
+  const next = focus(view, rows, index, x, mode(), mode() === "xy" && axis.manual ? axis.y : null);
+  commit(next, wheel ? `${index}:${mode()}` : null);
 }
 $("zoomIn").onclick = () => magnify(0.65);
 $("zoomOut").onclick = () => magnify(1.6);
-$("reset").onclick = () => {
-  zoom = null;
-  paint();
-};
-const plot = $("plot");
 function xy(e) {
-  const rect = plot.getBoundingClientRect(),
-    x = ((e.clientX - rect.left) * chart.W) / rect.width,
-    y = ((e.clientY - rect.top) * chart.H) / rect.height;
-  return { x, y, frac: (x - chart.L) / (chart.R - chart.L) };
+  const r = plot.getBoundingClientRect(),
+    x = ((e.clientX - r.left) * chart.W) / r.width,
+    y = ((e.clientY - r.top) * chart.H) / r.height;
+  const index = x < chart.L || x > chart.R ? -1 : chart.boxes.findIndex((b) => y >= b.T && y <= b.B);
+  return { x, y, index, frac: (x - chart.L) / (chart.R - chart.L) };
 }
 function hideTip() {
   $("tooltip").hidden = $("cursor").hidden = true;
 }
-plot.onwheel = (e) => {
-  if (!chart) return;
-  const { frac } = xy(e);
-  if (frac < 0 || frac > 1) return;
-  e.preventDefault();
-  magnify(e.deltaY < 0 ? 0.8 : 1.25, frac);
-};
-plot.onpointerdown = (e) => {
-  if (!chart || e.button !== 0) return;
-  const { frac } = xy(e);
-  if (frac < 0 || frac > 1) return;
-  plot.setPointerCapture(e.pointerId);
-  drag = { frac, domain: config.domain, moved: false };
-};
-plot.onpointercancel = () => (drag = null);
-plot.onpointerleave = hideTip;
-plot.onpointermove = (e) => {
-  if (!chart) return;
-  const { x, y, frac } = xy(e);
-  hideTip();
-  if (drag) {
-    const [a, b] = drag.domain;
-    if (Math.abs(drag.frac - frac) * (chart.R - chart.L) > 3) drag.moved = true;
-    if (drag.moved) limit(a + (drag.frac - frac) * (b - a), b - a);
-    return;
-  }
-  if (frac < 0 || frac > 1) return;
-  const [a, b] = config.domain,
-    t = a + (b - a) * frac,
-    tip = $("tooltip"),
-    cursor = $("cursor");
-  const rows = config.series
-    .filter((s) => t >= s.t[0] && t <= s.t.at(-1))
-    .map((s) => {
-      const i = nearest(s.t, t);
-      return `${s.title}：${fmt(s.values[i])} ${s.unit}`;
-    });
-  if (!rows.length) return;
-  cursor.hidden = tip.hidden = false;
-  cursor.style.cssText = `left:${x}px;top:${chart.boxes[0].T}px;height:${chart.boxes.at(-1).B - chart.boxes[0].T}px`;
-  tip.textContent = [`${t.toFixed(6)} min`, ...rows].join("\n");
+function tooltip(x, y, lines) {
+  const tip = $("tooltip");
+  tip.hidden = false;
+  tip.textContent = lines.join("\n");
   tip.style.left =
     Math.max(0, x + tip.offsetWidth + 20 > chart.W ? x - tip.offsetWidth - 12 : x + 12) + "px";
   tip.style.top = Math.max(0, Math.min(y, chart.H - tip.offsetHeight)) + "px";
+}
+function hover({ x, y, index, frac }) {
+  if (index < 0) return;
+  const view = config.view,
+    t = at(view.axes[index].x, frac);
+  const group = linked ? config.series : rows[index];
+  const lines = group
+    .filter((s) => t >= s.t[0] && t <= s.t.at(-1))
+    .map((s) => {
+      const i = nearest(s.t, t);
+      const line = s.title + "：" + fmt(s.values[i]) + " " + s.unit;
+      if (!alignment.showing()) return line;
+      return (
+        line +
+        "\n原始 " +
+        fmt(s.original[i], 8) +
+        " min · 调整后 " +
+        fmt(s.t[i], 8) +
+        " min（" +
+        fmt(s.t[i] * 60, 8) +
+        " s）"
+      );
+    });
+  if (!lines.length) return;
+  const top = chart.boxes[linked ? 0 : index].T,
+    bottom = (linked ? chart.boxes.at(-1) : chart.boxes[index]).B;
+  $("cursor").hidden = false;
+  $("cursor").style.cssText = `left:${x}px;top:${top}px;height:${bottom - top}px`;
+  tooltip(x, y, [`${t.toFixed(6)} min`, ...lines]);
+}
+plot.onwheel = (e) => {
+  if (!chart || !e.deltaY) return;
+  const p = xy(e);
+  if (p.index < 0) return;
+  e.preventDefault();
+  magnify(e.deltaY < 0 ? 0.8 : 1.25, p.index, p.frac, true);
 };
-plot.onpointerup = (e) => {
-  const old = drag;
+plot.oncontextmenu = (e) => {
+  if (chart && (drag || xy(e).index >= 0)) e.preventDefault();
+};
+plot.onpointerdown = (e) => {
+  if (!chart || drag || ![0, 2].includes(e.button)) return;
+  candidate = null;
+  const p = xy(e);
+  if (p.index < 0) return;
+  hideTip();
+  historyState.endWheel();
+  plot.setPointerCapture(e.pointerId);
+  drag = {
+    ...p,
+    id: e.pointerId,
+    pan: e.button === 2,
+    moved: false,
+    view: historyState.current,
+    mode: mode(),
+  };
+  if (e.shiftKey && !drag.pan && tab === "compare") {
+    if (!alignment.begin(drag, rows[p.index])) {
+      endDrag();
+      return;
+    }
+    plot.classList.add("shifting");
+  }
+  plot.classList.toggle("panning", drag.pan);
+};
+function endDrag() {
+  const d = drag;
   drag = null;
-  if (!chart || !old || old.moved || tab !== "slope") return;
-  const { frac } = xy(e),
-    [a, b] = config.domain,
-    t = data(current).t,
-    i = nearest(t, a + (b - a) * frac);
-  const add = $("targetMode").value === "time" ? fmt(t[i], 12) : i;
-  $("targets").value = [$("targets").value.trim(), add].filter((x) => x !== "").join(", ");
-  calculate();
+  if (d && plot.hasPointerCapture(d.id)) plot.releasePointerCapture(d.id);
+  $("selection").replaceChildren();
+  plot.classList.remove("panning", "shifting");
+  if (d?.shiftSeries) paint();
+  hideTip();
+}
+function cancelDrag() {
+  const restore = drag?.pan && drag.moved;
+  endDrag();
+  if (restore) paint();
+}
+plot.onpointercancel = plot.onlostpointercapture = (e) => {
+  if (drag?.id === e.pointerId) cancelDrag();
 };
-plot.ondblclick = () => {
-  if (tab !== "slope") $("reset").click();
+plot.onpointerleave = hideTip;
+window.addEventListener("blur", cancelDrag);
+function selection(p, d) {
+  const { T, B } = chart.boxes[d.index],
+    axis = d.view.axes[d.index];
+  const x = clamp(p.x, chart.L, chart.R),
+    y = clamp(p.y, T, B);
+  const x1 = Math.min(x, d.x),
+    x2 = Math.max(x, d.x),
+    y1 = Math.min(y, d.y),
+    y2 = Math.max(y, d.y);
+  const time = [x1, x2].map((v) => at(axis.x, (v - chart.L) / (chart.R - chart.L)));
+  const rect = d.mode === "xy",
+    signal = rect ? [y2, y1].map((v) => at(axis.y, (B - v) / (B - T))) : null;
+  return { x, y, x1, x2, y1, y2, time, signal, valid: x2 - x1 >= 5 && (!rect || y2 - y1 >= 5) };
+}
+function showSelection(sel, d) {
+  const { time, signal, x1, x2, y1, y2, x, y } = sel;
+  const overlay = $("selection");
+  overlay.replaceChildren();
+  chart.boxes.forEach(({ T, B }, i) => {
+    if (!linked && i !== d.index) return;
+    const div = document.createElement("div"),
+      rect = signal && i === d.index;
+    div.style.cssText = `left:${x1}px;top:${rect ? y1 : T}px;width:${x2 - x1}px;height:${rect ? y2 - y1 : B - T}px`;
+    if (i !== d.index) div.className = "secondary";
+    overlay.append(div);
+  });
+  const row = rows[d.index],
+    unit = row.every((s) => s.unit === row[0].unit) ? row[0].unit : "缩放值";
+  const values = signal || localRange(row, time);
+  tooltip(x, y, [
+    `时间 ${fmt(time[0], 9)} – ${fmt(time[1], 9)} min`,
+    `跨度 ${fmt(span(time))} min（${fmt(span(time) * 60)} s）`,
+    values ? `信号 ${values.map((v) => fmt(v, 9)).join(" – ")} ${unit}` : "未选中采样点",
+  ]);
+}
+function panTo(p, d) {
+  const axis = d.view.axes[d.index],
+    { T, B } = chart.boxes[d.index];
+  const time = bounded(axis.x[0] + (d.frac - p.frac) * span(axis.x), span(axis.x), extent);
+  let signal = null;
+  if (axis.manual && d.mode === "xy") {
+    const dy = ((p.y - d.y) * span(axis.y)) / (B - T);
+    signal = axis.y.map((v) => v + dy);
+  }
+  return focus(d.view, rows, d.index, time, "pan", signal);
+}
+plot.onpointermove = (e) => {
+  if (!chart) return;
+  const p = xy(e);
+  hideTip();
+  if (!drag) return hover(p);
+  if (drag.id !== e.pointerId) return;
+  if (Math.hypot(p.x - drag.x, p.y - drag.y) >= 5) drag.moved = true;
+  if (!drag.moved) return;
+  if (drag.shiftSeries) {
+    const s = drag.shiftSeries,
+      delta = alignment.delta(drag, p.frac);
+    const move = (p.frac - drag.frac) * (chart.R - chart.L);
+    const idx = config.series.indexOf(s);
+    for (const el of plot.querySelectorAll('[data-trace="' + idx + '"]'))
+      el.setAttribute("transform", "translate(" + move + " 0)");
+    tooltip(p.x, p.y, [s.f.label, "偏移量 " + fmt(s.offset + delta, 9) + " s"]);
+    return;
+  }
+  if (drag.pan) paint(panTo(p, drag));
+  else showSelection(selection(p, drag), drag);
+};
+function selectSlope(frac) {
+  const t = data(current).t,
+    i = nearest(t, at(config.view.axes[0].x, frac));
+  const add = $("targetMode").value === "time" ? fmt(t[i], 12) : i;
+  // Save the previous targets so a native double-click can undo its first click.
+  const before = $("targets").value;
+  $("targets").value = [before.trim(), add].filter((x) => x !== "").join(", ");
+  calculate();
+  slopeClick = before;
+}
+plot.onpointerup = (e) => {
+  if (!chart || !drag || e.pointerId !== drag.id) return;
+  const d = drag,
+    p = xy(e);
+  endDrag();
+  if (d.shiftSeries) {
+    if (Math.abs(p.x - d.x) >= 5) alignment.finish(d, p);
+    return;
+  }
+  if (!d.moved && Math.hypot(p.x - d.x, p.y - d.y) < 5) {
+    if (!d.pan && tab === "slope") candidate = d.frac;
+    if (!d.pan && tab === "compare") candidate = { d, row: rows[d.index] };
+    return;
+  }
+  if (d.pan) return commit(panTo(p, d));
+  const sel = selection(p, d);
+  if (!sel.valid) return;
+  commit(focus(d.view, rows, d.index, sel.time, d.mode, sel.signal));
+};
+plot.onclick = (e) => {
+  if (candidate != null && e.detail === 1) {
+    if (tab === "slope") selectSlope(candidate);
+    else if (tab === "compare") {
+      alignment.clearPick();
+      alignment.pick(candidate.d, candidate.row);
+    }
+  }
+  candidate = null;
+};
+plot.ondblclick = (e) => {
+  if (!chart || xy(e).index < 0) return;
+  if (tab === "compare") alignment.undoPick();
+  if (tab === "slope" && slopeClick !== null) {
+    $("targets").value = slopeClick;
+    if (slopeClick.trim()) calculate();
+    else {
+      points = [];
+      render();
+    }
+  }
+  $("reset").click();
 };
 function calculate() {
   if (!current) return;
@@ -461,7 +706,7 @@ document.addEventListener("click", (e) => {
 });
 function csv(rows, name) {
   save(
-    new Blob(["\ufeff", rows.map((row) => row.join(",")).join("\r\n")], {
+    new Blob(["\ufeff", rows.map((row) => row.map(csvCell).join(",")).join("\r\n")], {
       type: "text/csv;charset=utf-8",
     }),
     name + ".csv",
@@ -472,6 +717,7 @@ for (const btn of all("[data-output]"))
     $("options").hidden = true;
     const type = btn.dataset.output;
     try {
+      if (["aligned", "params"].includes(type)) return alignment.exportData(type);
       if (["png", "svg"].includes(type)) {
         if (!config) throw Error("当前没有可导出的谱图");
         await image(config, type);

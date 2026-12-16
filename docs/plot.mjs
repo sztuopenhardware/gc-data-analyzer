@@ -58,15 +58,19 @@ function trace(series, x, y, a, b, full) {
   }
   return coords.join(" ");
 }
-export function draw({ series, stacked, domain, stroke, paper, markers }, width, height, full = false) {
-  const [a, b] = domain,
-    rows = stacked ? series.map((s) => [s]) : [series];
+export function draw(
+  { series, stacked, view, stroke, paper, markers, axisTitle },
+  width,
+  height,
+  full = false,
+) {
+  const rows = stacked ? series.map((s) => [s]) : [series];
   const W = Math.max(310, Math.floor(width)),
     n = rows.length,
     small = W < 600;
   const L = small ? 67 : 92,
     R = W - (small ? 16 : 30),
-    gap = paper ? 9 : 14;
+    gap = (paper ? 9 : 14) + (!view.linked && n > 1 ? 23 : 0);
   const f = small ? 11 : 13,
     ink = paper ? "#171717" : "#52637b",
     axis = paper ? "#222" : "#bdc9d9";
@@ -77,7 +81,6 @@ export function draw({ series, stacked, domain, stroke, paper, markers }, width,
     );
   const line = (x1, y1, x2, y2, c = axis, extra = "") =>
     out.push(`<path d="M ${x1} ${y1} L ${x2} ${y2}" stroke="${c}" ${extra}/>`);
-  const X = (v) => L + ((R - L) * (v - a)) / (b - a);
   const measure = document.createElement("canvas").getContext("2d");
   measure.font = `500 ${f}px "Microsoft YaHei", sans-serif`;
   const legends = rows.map((row) => {
@@ -102,20 +105,17 @@ export function draw({ series, stacked, domain, stroke, paper, markers }, width,
     n === 1 ? 295 : 110,
     Math.floor((height - 66 - gap * (n - 1) - legends.reduce((a, c) => a + c.h, 0)) / n),
   );
-  const tickX = ticks(a, b, Math.max(3, Math.floor((R - L) / (b - a < 0.01 ? 84 : 60))));
   const sameUnit = series.every((s) => s.unit === series[0].unit);
   let top = 3;
   const boxes = [];
   rows.forEach((row, j) => {
-    let min = Infinity,
-      max = -Infinity;
-    for (const s of row) {
-      min = Math.min(min, s.min);
-      max = Math.max(max, s.max);
-    }
-    const delta = max - min || Math.abs(max) || 1;
-    min -= delta * 0.11;
-    max += delta * 0.09;
+    const {
+      x: [a, b],
+      y: [min, max],
+      empty,
+    } = view.axes[j];
+    const X = (v) => L + ((R - L) * (v - a)) / (b - a);
+    const tickX = ticks(a, b, Math.max(2, Math.floor((R - L) / (b - a < 0.01 ? 88 : 62))));
     const T = top + legends[j].h,
       B = T + ph,
       Y = (v) => B - (ph * (v - min)) / (max - min);
@@ -147,15 +147,18 @@ export function draw({ series, stacked, domain, stroke, paper, markers }, width,
       if (!paper) line(L, y, R, y, "#e0e7ef", 'stroke-dasharray="3 4"');
       line(L, y, L + (paper ? 5 : -4), y);
       if (paper) line(R, y, R - 5, y);
+      const precision = Math.max(5, Math.min(12, Math.ceil(Math.log10(Math.abs(v) / (max - min))) + 2));
       const val =
-        Math.abs(v) >= 1e5 || (Math.abs(v) > 0 && Math.abs(v) < 0.001) ? v.toExponential(1) : fmt(v, 5);
-      text(L - 9, y + 4, val, "end", val.length > 6 ? f - 2 : f);
+        Math.abs(v) >= 1e5 || (Math.abs(v) > 0 && Math.abs(v) < 0.001)
+          ? v.toExponential(Math.max(1, precision - 4))
+          : fmt(v, precision);
+      text(L - 9, y + 4, val, "end", Math.min(f, (L - 30) / (val.length * 0.54)));
     }
     for (const v of tickX) {
       const x = X(v);
       line(x, B, x, B + (paper ? -5 : 4));
       if (paper) line(x, T, x, T + 5);
-      if (j === n - 1) text(x, B + 21, fmt(v, 10));
+      if (j === n - 1 || !view.linked) text(x, B + 21, fmt(v, 11), x > W - 34 ? "end" : "middle");
     }
     line(L, T, L, B);
     line(L, B, R, B);
@@ -174,12 +177,24 @@ export function draw({ series, stacked, domain, stroke, paper, markers }, width,
         `transform="translate(${small ? 12 : 20} ${(T + B) / 2}) rotate(-90)"`,
       );
     out.push(`<g clip-path="url(#r${j})">`);
+    if (empty) text((L + R) / 2, (T + B) / 2, "该时间范围内无采样点");
+    else
+      for (const s of row) {
+        const points = trace(s, X, Y, a, b, full);
+        if (points)
+          out.push(
+            `<polyline data-trace="${series.indexOf(s)}" points="${points}" fill="none" stroke="${s.color}" stroke-width="${stroke}" stroke-linejoin="round"/>`,
+          );
+      }
     for (const s of row) {
-      const points = trace(s, X, Y, a, b, full);
-      if (points)
-        out.push(
-          `<polyline points="${points}" fill="none" stroke="${s.color}" stroke-width="${stroke}" stroke-linejoin="round"/>`,
-        );
+      if (s.ref == null || s.ref < a || s.ref > b) continue;
+      const x = X(s.ref),
+        y = Y(s.values[nearest(s.t, s.ref)]);
+      out.push('<g data-trace="' + series.indexOf(s) + '">');
+      line(x, T, x, B, s.color, 'stroke-dasharray="5 4" stroke-width="1.25"');
+      out.push(
+        `<circle cx="${x}" cy="${y}" r="4" stroke="white" stroke-width="1.5" fill="${s.color}"/></g>`,
+      );
     }
     for (const mark of markers) {
       if (mark[2] < 0 || mark[3] < a || mark[3] > b) continue;
@@ -205,7 +220,7 @@ export function draw({ series, stacked, domain, stroke, paper, markers }, width,
       ink,
       `transform="translate(${small ? 12 : 20} ${H / 2 - 15}) rotate(-90)"`,
     );
-  text((L + R) / 2, H - 10, "保留时间 (min)", "middle", f + 1);
+  text((L + R) / 2, H - 10, axisTitle || "保留时间 (min)", "middle", f + 1);
   const font = paper ? "'Times New Roman', SimSun, serif" : "'Segoe UI', 'Microsoft YaHei', sans-serif";
   return {
     W,

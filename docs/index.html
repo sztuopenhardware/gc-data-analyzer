@@ -87,6 +87,8 @@
               <button data-output="png">高清 PNG · 600 dpi</button
               ><button data-output="svg">矢量 SVG</button><button data-output="raw">当前通道 CSV</button
               ><button data-output="sg">滤波与导数 CSV</button
+              ><button data-output="aligned">对齐数据 CSV · 已勾选</button
+              ><button data-output="params">对齐参数 CSV · 已勾选</button
               ><button data-output="slope">斜率结果 CSV</button>
             </div>
           </div>
@@ -101,6 +103,63 @@
             <option value="zero">起点平移至零</option>
             <option value="norm">归一化 [0, 1]</option>
           </select>
+          <button id="alignOpen" aria-expanded="false" aria-controls="alignment">
+            <i data-i="align"></i>时间对齐<i data-i="chev"></i>
+          </button>
+          <div class="seg" id="compareTime" hidden>
+            <button id="original">对齐前</button><button id="shifted">对齐后</button>
+          </div>
+        </div>
+        <div id="alignment" hidden>
+          <div class="alignControls">
+            <label
+              >参考选取<select id="pickMode">
+                <option value="near">点击附近找峰</option>
+                <option value="point">点击指定时间</option>
+                <option value="max">全程最高峰</option>
+                <option value="manual">手动输入</option>
+              </select></label
+            >
+            <label
+              >特征位置<select id="feature">
+                <option value="smart">智能峰顶</option>
+                <option value="top">峰顶位置</option>
+                <option value="center">峰顶中心</option>
+                <option value="front">前沿半高点</option>
+                <option value="back">后沿半高点</option>
+              </select></label
+            >
+            <label
+              >对齐目标<select id="target">
+                <option value="zero">参考峰归零</option>
+                <option value="base">基准谱图</option>
+                <option value="custom">自定义时间</option>
+              </select></label
+            >
+            <select id="base" hidden aria-label="基准谱图"></select
+            ><input
+              id="custom"
+              aria-label="自定义时间（秒）"
+              type="number"
+              step="any"
+              placeholder="目标秒数"
+              hidden
+            /><label class="guideLine"><input id="guideLine" type="checkbox" checked />参考线</label>
+          </div>
+          <div id="alignTable">
+            <div class="alignRow alignHead">
+              <span>谱图 · 选择微调对象</span><span>原始参考 (s)</span><span>偏移量 (s)</span
+              ><span>定位方式</span>
+            </div>
+            <div id="entries"></div>
+          </div>
+          <div class="alignControls">
+            <button id="autoFind">自动识别最高峰</button
+            ><button class="primary" id="apply">应用对齐</button
+            ><button id="restore" class="link">恢复原始时间</button
+            ><span id="alignMsg" role="status"></span>
+          </div>
+          <div id="alignHelp"></div>
         </div>
         <div id="signal" class="controls" hidden>
           <strong>SG 滤波</strong
@@ -125,21 +184,38 @@
             计算斜率
           </button>
         </div>
-        <div class="toolbar">
-          <div id="info"></div>
-          <div class="spacer"></div>
-          <button id="zoomIn" title="放大时间轴"><i data-i="zoomin"></i></button
-          ><button id="zoomOut" title="缩小时间轴"><i data-i="zoomout"></i></button
-          ><button id="reset" title="重置视图"><i data-i="reset"></i></button
-          ><button id="expand" title="展开或收起谱图"><i data-i="expand"></i></button>
+        <div class="toolbar" aria-label="视图工具">
+          <div class="viewtools">
+            <button id="back" title="上一步 (Alt + ←)" disabled><i data-i="back"></i></button>
+            <button id="forward" title="下一步 (Alt + →)" disabled><i data-i="forward"></i></button>
+            <button id="reset" title="恢复全图（双击）"><i data-i="reset"></i>全图</button>
+            <span class="divider"></span>
+            <button id="zoomIn" title="放大时间轴"><i data-i="zoomin"></i></button>
+            <button id="zoomOut" title="缩小时间轴"><i data-i="zoomout"></i></button>
+          </div>
+          <div class="viewtools">
+            <label class="boxmode"
+              ><i data-i="box"></i>框选<select id="boxMode" aria-label="框选模式">
+                <option value="auto">X + Y 自适应</option>
+                <option value="x">仅 X 轴</option>
+                <option value="xy">XY 矩形</option>
+              </select></label
+            >
+            <button id="link" aria-pressed="true" title="同步子图的时间范围">
+              <i data-i="link"></i>联动
+            </button>
+            <button id="expand" title="展开或收起谱图"><i data-i="expand"></i></button>
+          </div>
         </div>
+        <div id="info"></div>
         <div id="plot">
+          <div id="selection"></div>
           <div id="drawing"></div>
           <div id="cursor" hidden></div>
           <div id="tooltip" hidden></div>
         </div>
         <div class="foot">
-          <i data-i="mouse"></i><span id="hint">滚轮缩放 · 拖动平移 · 双击复位</span
+          <i data-i="mouse"></i><span id="hint">滚轮缩放 · 左键框选 · 右键平移 · 双击复位</span
           ><span class="spacer"></span><span id="status"></span>
         </div>
         <section id="results" hidden>
@@ -165,7 +241,26 @@
       </p>
       <h3>谱图对比</h3>
       <p>
-        左侧勾选曲线，点击文件名切换当前文件，点击色块改色。堆叠时共享时间轴、纵轴独立。平移减去首点，归一化使用全程最小值和最大值。变换只影响对比视图，不改变分析输入。去零会移除所有末尾连续的零，包括可能真实的零值。
+        左侧勾选曲线，点击文件名切换当前文件，点击色块改色。堆叠时默认联动时间轴、纵轴独立。平移减去首点，归一化使用全程最小值和最大值。变换只影响对比视图，不改变分析输入。去零会移除所有末尾连续的零，包括可能真实的零值。
+      </p>
+      <h3>时间对齐</h3>
+      <p>
+        展开时间对齐面板，在堆叠图上依次单击参考峰附近（搜索 ±2
+        秒），或点击“自动识别最高峰”。请核对各峰是否为同一组分，再应用对齐。叠加模式先点表格中的谱图名称。参考时间与偏移量均以秒为单位；手填偏移量优先，可清空恢复计算。修改特征后请重新选峰。平顶取近似平台的中心；半高点使用对应侧约
+        3 秒内的最低值估算基线，重叠峰或饱和峰请人工复核。
+      </p>
+      <p>
+        Shift + 左键拖动单条曲线，Shift +
+        左右键按一个采样间隔微调所选曲线，即时生效。对齐前后可切换；恢复原始时间会清空参数。对齐只影响谱图对比，不改变滤波和斜率。导出对齐数据及参数使用已应用的设置，未对齐曲线单独标记。
+      </p>
+      <h3>框选与缩放</h3>
+      <p>
+        左键拖动框选，右键拖动平移，滚轮按指针位置缩放时间轴。默认按所选时间段自动调整纵轴；“仅 X
+        轴”保留当前纵轴，“XY 矩形”限定当前子图的两个坐标范围。按 Esc 取消，双击恢复全图。Alt + ← / →
+        可后退或前进，最多保存 50 个视图。
+      </p>
+      <p>
+        关闭联动后，各子图可独立操作；工具栏缩放作用于最近操作的子图。重新联动时同步它的时间范围。单击斜率谱图添加目标，拖动不会添加。
       </p>
       <h3>信号处理与斜率</h3>
       <p>
